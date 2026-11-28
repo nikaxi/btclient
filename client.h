@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include "torrent.h"
 #include <thread>
 #include <variant>
@@ -49,8 +50,10 @@ public:
 
     void set_local_bit_field(const Torrent &torrent)
     {
+        num_pieces = (int)torrent.info.pieces.size();      // 分片总数
+        total_length = torrent.info.length;                // 种子总长度
         auto bitfield_size = (torrent.info.pieces.size() + 7) / 8; // 计算 bitfield 的字节数
-        local_bit_field.resize(bitfield_size, 0);                  // 初始化为全 0，
+        local_bit_field.resize(bitfield_size, 0);          // 初始化为全 0，
     }
 
     explicit Client(std::vector<std::uint8_t> &peer_id_, const std::vector<std::uint8_t> &info_hash_) 
@@ -66,29 +69,24 @@ public:
         }
     }
 
-    void set_piece_buffer(int index, const std::vector<std::uint8_t> &buffer)
+    ~Client()
     {
-        auto thread_id = thread_id_str(std::this_thread::get_id());
-        std::lock_guard<std::mutex> lock(mtx);                     // 确保线程安全
-        if (tasks.find(index) != tasks.end() && tasks[index] == 2) // 检查该 piece 是否正在下载
+        // 先唤醒阻塞在 get_task 的工作线程，再通知事件循环退出并等待下载线程结束
+        stop();
+        connection->stop();
+        if (download_thread.joinable())
         {
-            return;
-        }
-        if (tasks.find(index) != tasks.end() && tasks[index] == 1) // 检查该 piece 是否正在下载
-        {
-            tasks[index] = 2; // 标记该 piece 已下载
-            progress++;       // 更新下载进度
-
-            int pos = index * piece_length;
-            if (piece_buffer.size() < pos + buffer.size())
-            {
-                piece_buffer.resize(pos + buffer.size());
-            }
-            std::memcpy(piece_buffer.data() + pos, buffer.data(), buffer.size());
-            set_bit(index);
-            LOG_INFO("[{}] task: {} 下载完成", thread_id, index);
+            download_thread.join();
         }
     }
+
+    void stop()
+    {
+        stopped_ = true;
+        task_cv.notify_all();
+    }
+
+    void set_piece_buffer(int index, const std::vector<std::uint8_t> &buffer);
 
     void download();
 
@@ -122,10 +120,21 @@ public:
         return info_hash;
     }
 
+    const std::vector<std::uint8_t> &get_peer_id() const
+    {
+        return peer_id;
+    }
+
     int get_piece_len() const
     {
         return piece_length;
     }
+
+    // 指定索引分片的实际长度（最后一个分片可能较短）
+    int get_piece_len_at(int index) const;
+
+    // 把下载中的任务放回队列（对端断开/阻塞时使用）
+    void release_task(int index);
 
     void reset_task(int index)
     {
@@ -154,7 +163,11 @@ private:
     std::mutex mtx;                         // 用于保护 local_bit_field 和 piece_buffer 的互斥锁
     std::map<int, int> tasks;               // 用于存储每个 piece的下载状态，key 是 piece 索引，value 是下载状态（1: 下载中, 2: 已下载）
     int piece_length;                       // 每个 piece 的长度
+    int num_pieces = 0;                     // 分片总数
+    long long total_length = 0;             // 种子总长度
     std::shared_ptr<PeerConnection> connection; // 用于管理与 peer 的连接
+    std::thread download_thread;                // 后台运行下载事件循环的线程
+    std::atomic<bool> stopped_{false};
     std::queue<int> task_queue;
     std::condition_variable task_cv;
 };

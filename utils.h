@@ -75,11 +75,11 @@ inline std::vector<std::uint8_t> generate_info_hash(std::string &file_path) {
     return std::vector<std::uint8_t>(info_hash.begin(), info_hash.end());
 }
 inline std::vector<std::uint8_t> generate_peer_id() {
-    std::vector<std::uint8_t> peer_id(20);
-    for (int i = 0; i < 20; i++) {
-        peer_id[i] = static_cast<std::uint8_t>(rand() % 256);
+    std::string peer_id = "-TR2940-";
+    for (int i = 0; i < 12; i++) {
+        peer_id += static_cast<char>(rand() % 256);
     }
-    return peer_id;
+    return std::vector<std::uint8_t>(peer_id.begin(), peer_id.end());
 }
 
 
@@ -87,45 +87,15 @@ inline std::vector<std::uint8_t> generate_peer_id() {
 
 inline std::string parse_announce_url(const std::string &url) {
     std::string host; 
-    // 1. 查找协议分隔符 "://"
     size_t proto_pos = url.find("://");
-    if (proto_pos == std::string::npos) {
-        // 如果没有协议，假设从开头开始
-        proto_pos = 0;
-    } else {
-        // 包含协议部分 (.*://)
-        proto_pos += 3; 
-    }
-
-    // 2. 查找路径分隔符 '/' (从协议之后开始找)
-    size_t path_pos = url.find('/', proto_pos);
+    size_t path_pos = url.find('/', proto_pos + 3);
 
     if (path_pos != std::string::npos) {
-        // 提取 Host: 从开头到第一个 '/' 之前
-        host = url.substr(proto_pos, path_pos - proto_pos);
-    } else {
-        // 没有路径，整个剩余部分都是 Host
-        host = url.substr(proto_pos);
+        host = url.substr(0, path_pos);
     }
-
     return host;
 }
 
-// inline std::string url_encode(const std::vector<std::uint8_t>& data) {
-//     // 预分配内存，避免 std::string 动态扩容
-//     std::string result;
-//     result.reserve(data.size() * 3); 
-    
-//     // 十六进制字符查找表（大写，符合 BT 规范）
-//     static const char hex_chars[] = "0123456789ABCDEF";
-
-//     for (auto byte : data) {
-//         result.push_back('%');
-//         result.push_back(hex_chars[(byte >> 4) & 0x0F]); // 取高 4 位
-//         result.push_back(hex_chars[byte & 0x0F]);        // 取低 4 位
-//     }
-//     return result;
-// }
 
 inline std::string url_encode(const std::vector<std::uint8_t>& data) {
     std::ostringstream escaped;

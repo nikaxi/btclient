@@ -16,6 +16,8 @@
 
 #include <stdexcept>
 #include <memory>
+#include <mutex>
+#include <atomic>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -123,8 +125,15 @@ struct Peer : public std::enable_shared_from_this<Peer>
 
     bool handle_piece_message(const std::vector<uint8_t> &payload);
 
+    // 获取/继续请求当前任务的分片块
+    void assign_task(int index);
+    void request_blocks(int index);
+    bool peer_has_piece(uint32_t index) const;
+
     void handle_events(int fd)
     {
+        // 同一个 peer 可能被多个工作线程同时调度，必须串行化其状态访问
+        std::lock_guard<std::recursive_mutex> lock(mutex);
         read_data(fd); // 读取数据
         return;
     }
@@ -146,16 +155,18 @@ struct Peer : public std::enable_shared_from_this<Peer>
         return true;
     }
 
-    int socket_fd;
+    int socket_fd = -1;
     std::vector<std::uint8_t> bit_field;
-    std::vector<std::uint8_t> peer_id;
     std::vector<std::uint8_t> piece_buffer; // 用于存储接收到的 piece 数据
     Client *client;
     std::array<std::byte, 4> ip;
     std::array<std::byte, 2> port;
-    int handshake_state = 0; // 0: 未握手, 1: 握手中, 2: 已握手
+    std::atomic<int> handshake_state{0}; // 0: 未握手, 1: 握手中, 2: 已握手
     std::vector<uint8_t> recv_buffer; // 用于存储接收到的 piece 数据
-    std::mutex mutex;
+    std::recursive_mutex mutex; // 可重入：read_data→close_conn 等链路会在同线程多次加锁
+    int current_task = -1;      // 当前正在下载的 piece 索引，-1 表示空闲
+    size_t task_bytes_received = 0;
+    std::vector<bool> task_blocks;
 };
 
 #endif

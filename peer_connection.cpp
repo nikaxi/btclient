@@ -16,15 +16,17 @@ void PeerConnection::start_thread_pool()
 
 void PeerConnection::run()
 {
+    running_ = true;
     start_thread_pool();
     for (auto &peer : peers)
     {
         peer->connect();
     }
-    while (true)
+    while (running_)
     {
         wait_for_events();
     }
+    stop_thread_pool();
 }
 
 void PeerConnection::thread_worker()
@@ -33,17 +35,23 @@ void PeerConnection::thread_worker()
     {
         std::unique_lock<std::mutex> lock(task_mutex);
         task_cv.wait(lock, [this]
-                     {  LOG_INFO("[{}] task_cv.wait() returned, task_queue.size() = {}", thread_id_str(std::this_thread::get_id()), task_queue.size());
-                        return !task_queue.empty(); 
+                    {  
+                        return !running_ || !task_queue.empty(); 
                     });
+
+        LOG_INFO("唤醒 [{}] task_cv.wait() returned, task_queue.size() = {}", thread_id_str(std::this_thread::get_id()), task_queue.size());
+        if (!running_ && task_queue.empty())
+        {
+            break;
+        }
 
         if (!task_queue.empty())
         {
             auto [fd, peer] = task_queue.front();
             task_queue.pop();
+            lock.unlock();
             peer->handle_events(fd);
         }
-        lock.unlock();
     }
 }
 

@@ -39,13 +39,13 @@ int main() {
 
         // announce 失败时重试，避免拿不到 peers 后仍然进入下载循环
         bool got_peers = false;
-        for (int retry = 0; retry < 3 && !got_peers; ++retry)
+        for (int retry = 0; retry < 10 && !got_peers; ++retry)
         {
             got_peers = client.get_peers(torrent);
             if (!got_peers)
             {
-                std::cout << "获取 peers 失败，5 秒后重试..." << std::endl;
-                sleep(5);
+                std::cout << "获取 peers 失败，3 秒后重试..." << std::endl;
+                sleep(3);
             }
         }
         if (!got_peers)

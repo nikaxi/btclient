@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 #include <mutex>
+#include <atomic>
 #include <unordered_map>
 #include <memory>
 #include "peer.h"
@@ -41,6 +42,7 @@ private:
     std::condition_variable task_cv;
     std::mutex task_mutex;
     std::vector<std::thread> worker_threads;
+    std::atomic<bool> running_{true};
     void start_thread_pool();
     void thread_worker();
 
@@ -52,6 +54,13 @@ public:
     ~PeerConnection();
 
     void run();
+
+    // 请求事件循环与工作线程退出，run() 返回后连接线程即可安全 join
+    void stop()
+    {
+        running_ = false;
+        task_cv.notify_all();
+    }
 
     void add_peers(std::vector<std::shared_ptr<Peer>> &&peers_)
     {
@@ -144,6 +153,8 @@ public:
         {
             LOG_ERROR("epoll_ctl delete failed: {} fd: {} epoll_fd: {}", strerror(errno), fd, epoll_fd);
             return false;
+        } else {
+            fds.erase(fd);
         }
         return true;
     }
@@ -154,7 +165,7 @@ public:
     {
         struct epoll_event events[50];                   // 最多处理50个事件
         // 1 秒超时，避免没有事件时永久阻塞，方便后续做定期重试/状态检查
-        int nfds = epoll_wait(epoll_fd, events, 50, 1000);
+        int nfds = epoll_wait(epoll_fd, events, 50, 3000);
         if (nfds == -1)
         {
             if (errno == EINTR)
@@ -177,21 +188,22 @@ public:
             if (peer)
             {
                 if (event & EPOLLOUT) {
-                    peer->handshake(); // 发送握手消息
+                    // 未握手的连接才发送握手（立即成功的 connect 可能已在 connect() 中发过）
                     if (peer->handshake_state == 0) {
+                        peer->handshake(); // 发送握手消息
                         peer->handshake_state = 1; // 更新握手状态
                     }
                     modify(fd, EPOLLIN | EPOLLET); // 修改为只监听可读事件
-                } 
+                }
                 if (event & EPOLLIN) {
                     // 这里优化成推送到任务队列就可以了
+                    std::lock_guard<std::mutex> lock(task_mutex);
                     task_queue.push(std::make_pair(fd, peer));
                     task_cv.notify_one();
                 }
                 if (event & (EPOLLERR | EPOLLHUP)) {
                     LOG_WARN("EPOLLERR or EPOLLHUP for fd: {}", fd);
-                    del_fd(fd);
-                    peer->close_conn(fd);
+                    peer->close_conn(fd); // close_conn 内部会从 epoll 移除并关闭 fd
                 }
             }
             else

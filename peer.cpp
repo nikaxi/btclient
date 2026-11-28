@@ -30,21 +30,18 @@ bool Peer::connect()
             ::close(socket_fd);
             return false;
         }
-        if (!connection->add(socket_fd, EPOLLOUT | EPOLLET, shared_from_this()))
-        {
-            ::close(socket_fd);
-            return false;
-        }
     }
     else
     {
-        // 这里基本只能是回环连接成功的情况，直接添加到 epoll 监听
-        if (!connection->add(socket_fd, EPOLLIN | EPOLLET, shared_from_this()))
-        {
-            LOG_WARN("Failed to add socket_fd {} to epoll", socket_fd);
-            ::close(socket_fd);
-            return false;
-        }
+        // 连接立即成功（如回环），直接发送握手
+        handshake();
+        handshake_state = 1;
+    }
+    // 统一注册可写事件，握手消息在 EPOLLOUT 回调中发送，再切为可读
+    if (!connection->add(socket_fd, EPOLLOUT | EPOLLET, shared_from_this()))
+    {
+        ::close(socket_fd);
+        return false;
     }
     return true;
 }
@@ -73,6 +70,7 @@ bool Peer::read_exact(uint8_t *buffer, size_t len)
 
 void Peer::handshake()
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
     // 构建 handshake 消息
     std::vector<uint8_t> handshake_msg(68);
 
@@ -82,7 +80,8 @@ void Peer::handshake()
     std::copy(pstr.begin(), pstr.end(), handshake_msg.begin() + 1);            // pstr
     std::fill(handshake_msg.begin() + 20, handshake_msg.begin() + 28, 0);      // reserved
     std::copy(info_hash.begin(), info_hash.end(), handshake_msg.begin() + 28); // info_hash
-    std::copy(peer_id.begin(), peer_id.end(), handshake_msg.begin() + 48);     // peer_id
+    const auto &my_peer_id = client->get_peer_id();
+    std::copy(my_peer_id.begin(), my_peer_id.end(), handshake_msg.begin() + 48); // peer_id
     // 发送 handshake 消息
     if (!send_raw(handshake_msg.data(), handshake_msg.size()))
     {
@@ -92,37 +91,60 @@ void Peer::handshake()
 
 bool Peer::handle_piece_message(const std::vector<uint8_t> &payload)
 {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (payload.size() < 8)
+    if (payload.size() < 9)
     {
         log_with_thread_id("payload 字节不足8");
-        return false; // 至少需要 4(index) + 4(begin) 字节
+        return false; // 至少需要 4(index) + 4(begin) + 1(data) 字节
     }
 
     uint32_t index = (payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
     uint32_t begin = (payload[4] << 24) | (payload[5] << 16) | (payload[6] << 8) | payload[7];
+    size_t block_len = payload.size() - 8;
 
-    // 这里可以将数据存储到对应的 piece 缓冲区中
-    if (piece_buffer.size() < begin + (payload.size() - 8))
+    // 忽略非当前任务的分片（如被 choke/释放后对端仍发来的旧数据）
+    if (current_task == -1 || index != (uint32_t)current_task)
     {
-        piece_buffer.resize(begin + (payload.size() - 8));
+        LOG_WARN("[{}] Peer {} 收到非当前任务的分片 index={}, current_task={}", thread_id_str(std::this_thread::get_id()), to_string(), index, current_task);
+        return false;
+    }
+
+    int expected_len = client->get_piece_len_at(index);
+    if (begin % 16384 != 0 || begin + block_len > (uint32_t)expected_len)
+    {
+        LOG_WARN("[{}] Peer {} 分片{} 块越界: begin={}, len={}, expected={}", thread_id_str(std::this_thread::get_id()), to_string(), index, begin, block_len, expected_len);
+        return false;
+    }
+
+    size_t block_index = begin / 16384;
+    if (task_blocks.empty() || block_index >= task_blocks.size())
+    {
+        LOG_WARN("[{}] Peer {} 分片{} 块索引异常: {}", thread_id_str(std::this_thread::get_id()), to_string(), index, block_index);
+        return false;
+    }
+
+    if (piece_buffer.size() < (size_t)expected_len)
+    {
+        piece_buffer.resize(expected_len, 0);
     }
 
     std::copy(payload.begin() + 8, payload.end(), piece_buffer.begin() + begin);
-    // 检查是否已经接收完整个 piece，如果是，则调用 Client 的 set_piece_buffer 方法
-    if (begin + (payload.size() - 8) >= client->get_piece_len())
+    if (!task_blocks[block_index])
+    {
+        task_blocks[block_index] = true;
+        task_bytes_received += block_len;
+    }
+
+    // 全部块都收到才算整个分片完成
+    if (task_bytes_received >= (size_t)expected_len)
     {
         client->set_piece_buffer(index, piece_buffer);
-        piece_buffer.clear(); // 清空缓冲区，为下一个 piece 做准备
-        // send_have(index);  // 纯下载不需要发送have 消息
-        // 分片下载完成
+        piece_buffer.clear();
+        task_blocks.clear();
+        task_bytes_received = 0;
+        LOG_INFO("分片{} 下载完成", index);
         return true;
     }
-    else
-    {
-        // 未完成
-        return false;
-    }
+    return false;
 }
 bool Peer::send_interested()
 {
@@ -176,9 +198,7 @@ bool Peer::process_incoming_message(const std::vector<uint8_t> &data)
 {
     bool finished = false;
     auto thread_id = std::this_thread::get_id();
-    auto len = client->get_piece_len();
-
-    // 3. 验证消息长度和结构
+    // 验证消息长度和结构
     if (data.size() < 1)
     {
         LOG_WARN("[{}] 收到无效消息: 数据长度不足", thread_id_str(std::this_thread::get_id()));
@@ -192,30 +212,48 @@ bool Peer::process_incoming_message(const std::vector<uint8_t> &data)
     // 4. 验证 payload 长度 (根据消息类型)
     switch (msg_id)
     {
-    case 3: // Piece 消息需要至少 9 字节 (index:4, begin:4, block:1+)
+    case 7: // Piece 消息需要至少 9 字节 (index:4, begin:4, block:1+)
         if (payload.size() < 9)
         {
             LOG_WARN("[{}] 收到无效 Piece 消息: 数据不足 {} bytes", thread_id_str(std::this_thread::get_id()), 9);
             return false;
         }
         break;
-        // 可以添加其他消息类型的验证...
     }
 
     switch (msg_id)
     {
     case 0: // Choke
-        std::cout << "[" << thread_id << "][Peer]" << to_string() << " 收到 Choke (被阻塞)" << std::endl;
+    {
+        LOG_INFO("[{}] Peer {} 收到 Choke (被阻塞)", thread_id_str(std::this_thread::get_id()), to_string());
+        // 放回当前任务，由其他 peer 继续下载
+        if (current_task != -1)
+        {
+            client->release_task(current_task);
+            current_task = -1;
+            task_bytes_received = 0;
+            task_blocks.clear();
+        }
         break;
+    }
     case 1: // Unchoke
     {
         LOG_INFO("[{}] Peer {} 收到 Unchoke (解除阻塞)", thread_id_str(std::this_thread::get_id()), to_string());
-        auto i = client->get_task();
-        for (int offset = 0; offset < len; offset += 16384)
+        if (current_task == -1)
         {
-            uint32_t request_length = std::min(static_cast<uint32_t>(16384), static_cast<uint32_t>(len - offset));
-            send_request(i, offset, request_length);
+            int i = client->get_task();
+            if (i == -1)
+            {
+                break; // 没有待下载任务
+            }
+            if (!peer_has_piece(i))
+            {
+                client->release_task(i);
+                break; // 对方没有该分片，放回队列
+            }
+            assign_task(i);
         }
+        request_blocks(current_task);
     }
     break;
     case 2:
@@ -226,13 +264,27 @@ bool Peer::process_incoming_message(const std::vector<uint8_t> &data)
         LOG_INFO("[{}] Peer {} 收到 Not Interested (对方不感兴趣)", thread_id_str(std::this_thread::get_id()), to_string());
         break;
     case 4:
+    {
         LOG_INFO("[{}] Peer {} 收到 Have 消息", thread_id_str(std::this_thread::get_id()), to_string());
+        if (payload.size() >= 4)
+        {
+            uint32_t idx = (payload[0] << 24) | (payload[1] << 16) | (payload[2] << 8) | payload[3];
+            size_t byte = idx / 8;
+            if (bit_field.size() <= byte)
+            {
+                bit_field.resize(byte + 1, 0);
+            }
+            bit_field[byte] |= static_cast<uint8_t>(1 << (7 - (idx % 8)));
+        }
         break;
+    }
     case 5:
+    {
         LOG_INFO("[{}] Peer {} 收到 Bitfield 消息", thread_id_str(std::this_thread::get_id()), to_string());
-        bit_field.insert(bit_field.end(), payload.begin(), payload.end());
+        bit_field = payload;
         send_interested(); // 发送感兴趣消息
         break;
+    }
     case 7:
     { // Piece (实际数据)
         LOG_INFO("[{}] Peer {} 收到 Piece 消息", thread_id_str(std::this_thread::get_id()), to_string());
@@ -240,20 +292,18 @@ bool Peer::process_incoming_message(const std::vector<uint8_t> &data)
         // 是否已经下载完成
         if (finished)
         {
-            auto i = client->get_task();
+            current_task = -1;
+            int i = client->get_task();
             if (i != -1)
             {
-                if ((bit_field[i / 8] & (1 << (7 - (i % 8)))) == 0)
+                if (!peer_has_piece(i))
                 {
-                    std::cout << "[" << thread_id << "][Peer] Piece " << i << ": 对方没有该分片，跳过" << std::endl;
+                    client->release_task(i);
                 }
                 else
                 {
-                    for (int offset = 0; offset < len; offset += 16384)
-                    {
-                        uint32_t request_length = std::min(static_cast<uint32_t>(16384), static_cast<uint32_t>(len - offset));
-                        send_request(i, offset, request_length);
-                    }
+                    assign_task(i);
+                    request_blocks(i);
                 }
             }
         }
@@ -299,73 +349,149 @@ void Peer::send_have(uint32_t index)
 
 void Peer::read_data(int fd)
 {
-    // 读取数据的缓冲区
-    // Non-blocking read with timeout
-    uint8_t buffer[4096];
-    ssize_t bytes_received = ::recv(fd, buffer, sizeof(buffer), 0);
-    auto pos = recv_buffer.size();
-    if (bytes_received > 0)
+    // 同一连接只允许当前活跃 fd 处理；被 close 后的残余任务直接丢弃
+    if (fd != socket_fd || socket_fd == -1)
     {
-        recv_buffer.insert(recv_buffer.begin() + pos, buffer, buffer + bytes_received);
-        memset(buffer, 0, sizeof(buffer)); // 清空缓冲区
-    }
-    else if (bytes_received == 0)
-    {
-        LOG_INFO("[{}] Peer {} 对端关闭连接", thread_id_str(std::this_thread::get_id()), to_string());
-        close_conn(fd);
         return;
     }
-    else
+
+    // 1. 把 socket 上可读数据全部读入缓冲区
+    for (;;)
     {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        uint8_t buffer[16384];
+        ssize_t bytes_received = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (bytes_received > 0)
         {
+            recv_buffer.insert(recv_buffer.end(), buffer, buffer + bytes_received);
+            continue;
+        }
+        if (bytes_received == 0)
+        {
+            LOG_INFO("[{}] Peer {} 对端关闭连接", thread_id_str(std::this_thread::get_id()), to_string());
+            close_conn(fd);
             return;
         }
+        if (errno == EINTR)
+        {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        {
+            break; // 数据读完，进入解析
+        }
+        LOG_WARN("[{}] Peer {} recv 失败: {}", thread_id_str(std::this_thread::get_id()), to_string(), strerror(errno));
         close_conn(fd);
         return;
     }
 
+    // 2. 握手还没完成：解析对端的 68 字节握手
     if (handshake_state == 1)
     {
-        if (recv_buffer.size() >= 68)
+        if (recv_buffer.size() < 68)
         {
-            std::vector<uint8_t> handshake_msg(recv_buffer.begin(), recv_buffer.begin() + 68);
-            if (valid_handshake(handshake_msg))
-            {
-                handshake_state = 2; // 握手成功
-                LOG_INFO("[{}] Peer {} 握手成功", thread_id_str(std::this_thread::get_id()), to_string());
-                recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 68);
-            }
-            else
-            {
-                LOG_WARN("[{}] Peer {} 握手失败", thread_id_str(std::this_thread::get_id()), to_string());
-                close_conn(fd);
-                return;
-            }
+            return; // 等待更多数据
         }
+        std::vector<uint8_t> handshake_msg(recv_buffer.begin(), recv_buffer.begin() + 68);
+        if (!valid_handshake(handshake_msg))
+        {
+            LOG_WARN("[{}] Peer {} 握手失败", thread_id_str(std::this_thread::get_id()), to_string());
+            close_conn(fd);
+            return;
+        }
+        handshake_state = 2; // 握手成功
+        LOG_INFO("[{}] Peer {} 握手成功", thread_id_str(std::this_thread::get_id()), to_string());
+        recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 68);
     }
-    if (handshake_state == 2 && recv_buffer.size() >= 4)
-    {
-            uint32_t msg_len = (recv_buffer[0] << 24) | (recv_buffer[1] << 16) | (recv_buffer[2] << 8) | recv_buffer[3];
-            if (msg_len == 0 || (msg_len > 16 * 1024 * 1024)) // Keep-Alive 消息或过大的消息
-            {
-                recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 4);
-                return;
-            }
-            if (recv_buffer.size() < 4 + msg_len)
-            {
-                return; // 等待更多数据
-            }
 
-            LOG_INFO("[{}] Peer {} 收到消息长度: {} 字节 recv_buffer: {}", thread_id_str(std::this_thread::get_id()), to_string(), msg_len, recv_buffer.size());
-            std::vector<uint8_t> msg(recv_buffer.begin() + 4, recv_buffer.begin() + 4 + msg_len);
-            process_incoming_message(msg);
-            recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 4 + msg_len);
+    // 3. 循环解析缓冲区中所有完整的消息
+    while (handshake_state == 2 && recv_buffer.size() >= 4)
+    {
+        uint32_t msg_len = (recv_buffer[0] << 24) | (recv_buffer[1] << 16) | (recv_buffer[2] << 8) | recv_buffer[3];
+        if (msg_len == 0)
+        {
+            // Keep-Alive 消息，丢弃长度前缀，继续解析
+            recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 4);
+            continue;
+        }
+        if (msg_len > 16 * 1024 * 1024) // 消息过大，对端异常
+        {
+            LOG_WARN("[{}] Peer {} 消息过大: {} 字节", thread_id_str(std::this_thread::get_id()), to_string(), msg_len);
+            close_conn(fd);
+            return;
+        }
+        if (recv_buffer.size() < 4 + msg_len)
+        {
+            return; // 数据还没到齐，等下次 EPOLLIN
+        }
+
+        LOG_INFO("[{}] Peer {} 收到消息长度: {} 字节 recv_buffer: {}", thread_id_str(std::this_thread::get_id()), to_string(), msg_len, recv_buffer.size());
+        std::vector<uint8_t> msg(recv_buffer.begin() + 4, recv_buffer.begin() + 4 + msg_len);
+        process_incoming_message(msg);
+        recv_buffer.erase(recv_buffer.begin(), recv_buffer.begin() + 4 + msg_len);
     }
 }
 
 void Peer::close_conn(int fd)
 {
+    std::lock_guard<std::recursive_mutex> lock(mutex);
+    // 同一连接只能关闭一次
+    if (fd != socket_fd || socket_fd == -1)
+    {
+        return;
+    }
+
+    // 把尚未完成的任务放回队列，供其他 peer 下载
+    if (current_task != -1)
+    {
+        client->release_task(current_task);
+        current_task = -1;
+        task_bytes_received = 0;
+        task_blocks.clear();
+    }
+
+    // 从 epoll 映射中移除，避免 fd 复用后的条目混乱
+    auto conn = client->get_connection();
+    if (conn)
+    {
+        conn->del_fd(fd);
+    }
+
     ::close(fd);
+    socket_fd = -1;
     LOG_INFO("[{}] Peer {} 关闭连接", thread_id_str(std::this_thread::get_id()), to_string());
+}
+
+void Peer::assign_task(int index)
+{
+    current_task = index;
+    task_bytes_received = 0;
+    piece_buffer.clear();
+    task_blocks.clear();
+    int expected_len = client->get_piece_len_at(index);
+    size_t nblocks = (expected_len + 16383) / 16384;
+    task_blocks.assign(nblocks, false);
+}
+
+void Peer::request_blocks(int index)
+{
+    int expected_len = client->get_piece_len_at(index);
+    for (int offset = 0; offset < expected_len; offset += 16384)
+    {
+        uint32_t request_length = static_cast<uint32_t>(std::min(static_cast<size_t>(16384), static_cast<size_t>(expected_len - offset)));
+        send_request(index, offset, request_length);
+    }
+}
+
+bool Peer::peer_has_piece(uint32_t index) const
+{
+    if (bit_field.empty())
+    {
+        return true; // 对方未发 bitfield，乐观认为拥有
+    }
+    size_t byte = index / 8;
+    if (byte >= bit_field.size())
+    {
+        return false;
+    }
+    return (bit_field[byte] & (1 << (7 - (index % 8)))) != 0;
 }
